@@ -8,6 +8,8 @@
 #include <stdint.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <stdarg.h>
 int __android_log_print(int,const char*,const char*,...);
 #define LOG(...) __android_log_print(4,"SHADOWHOOK",__VA_ARGS__)
 typedef unsigned U;
@@ -23,6 +25,43 @@ static U prog, fbo, bSrc=1, bDst=0, sFunc=0x207, sVal=0xffffffffu, sFail=0x1E00,
 static int sRef, blendOn, depthOn, stencilOn, offsetOn, dWrite=1;
 static int loc[4096];            // lokasi uShadow+1 per program
 static long nShadow, nFrame;
+// batas bayangan per frame: naik kalau lancar, turun kalau berat
+static int maxB=400, budget=150, used;
+static double lastT, avg=33.0;
+static char cfg[512];
+static float dark=0.42f;
+static FILE*(*o_fopen)(const char*,const char*);
+static int (*o_open)(const char*,int,...);
+static void seen(const char*p){ if(p && strstr(p,"trainzoptions.txt") && strlen(p)<sizeof(cfg)) strcpy(cfg,p); }
+static FILE*h_fopen(const char*p,const char*m){ seen(p); return o_fopen(p,m); }
+static int h_open(const char*p,int fl,...){
+  va_list a; va_start(a,fl); int mode=va_arg(a,int); va_end(a);
+  seen(p); return o_open(p,fl,mode);
+}
+static void settings(void){
+  if(!cfg[0]) return;
+  FILE*f=fopen(cfg,"r"); if(!f) return;
+  char line[256]; int v, m=400, g=42;
+  while(fgets(line,sizeof(line),f)){
+    if(sscanf(line,"-bayangan=%d",&v)==1 && v>=0 && v<=2000) m=v;
+    if(sscanf(line,"-gelap=%d",&v)==1 && v>=5 && v<=90) g=v;
+  }
+  fclose(f);
+  if(m!=maxB || (int)(dark*100+0.5f)!=g) LOG("setelan: bayangan=%d gelap=%d",m,g);
+  maxB=m; dark=g/100.0f;
+}
+static void frame(void){
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
+  double now=t.tv_sec*1000.0+t.tv_nsec/1e6, dt=now-lastT;
+  if(dt<5.0) return;                 // clear kedua di frame yang sama
+  lastT=now; used=0;
+  static int tick; if(tick++%90==0) settings();
+  if(dt<200.0) avg=avg*0.9+dt*0.1;   // abaikan jeda loading
+  if(avg>40.0) budget-=8; else if(avg<35.0) budget+=4;
+  if(budget<0) budget=0;
+  if(budget>maxB) budget=maxB;
+  if(++nFrame%300==0){ LOG("frame %ld, %.0f ms, batas %d, gambar bayangan %ld",nFrame,avg,budget,nShadow); nShadow=0; }
+}
 
 static char* join(int n,const char*const*s,const int*len){
   size_t t=0; for(int i=0;i<n;i++) t+=(len&&len[i]>=0)?(size_t)len[i]:strlen(s[i]);
@@ -37,36 +76,45 @@ static char* splice(const char*s,const char*at,size_t cut,const char*add){
 }
 static char* patch(const char*src){
   const char*m=strstr(src,"void main"); if(!m) return 0;
-  const char*key="vec4 screenPosition = mvp * vec4(position, 1.0);";
-  const char*v=strstr(src,key);
-  if(v){ // vertex shader objek
-    if(!strstr(src,"// default.vsh")||!strstr(src,"lightDirection")) return 0;
-    char*a=splice(src,v,strlen(key),
-      "vec3 p = position;\n"
-      "if (uShadow > 0.5) {\n"
-      "  vec3 L = lightDirection[0].xyz;\n"
+  const char*k1="vec4 screenPosition = mvp * vec4(position, 1.0);";
+  const char*k2="vec4 screenPosition = mvp * vPos;";
+  const char*v1=strstr(src,k1), *v2=strstr(src,k2);
+  int obj = strstr(src,"// default.vsh")||strstr(src,"// notex.vsh")||
+            (strstr(src,"Bump")&&strstr(src,"Main.vsh"));
+  if((v1&&obj)||v2){                       // vertex shader objek
+    const char*at=v2?v2:v1; const char*key=v2?k2:k1;
+    const char*light = (!v2&&strstr(src,"lightDirection")) ? "lightDirection[0].xyz" : "mainLightDir";
+    if(!strstr(src,"lightDirection")&&!strstr(src,"mainLightDir")) return 0;
+    char add[1024];
+    snprintf(add,sizeof(add),
+      "vec3 sp = %s;\n"
+      "if (uShadow + uShadowVS > 0.01) {\n"
+      "  vec3 L = %s;\n"
       "  if (dot(L,L) < 0.01) L = vec3(0.35, 0.25, -0.9);\n"
-      "  L = normalize(L); L.z = min(L.z, -0.35);\n"
-      "  float t = max(p.z - 0.05, 0.0) / (-L.z);\n"
-      "  p = vec3(p.xy + L.xy * t, 0.05);\n"
+      "  L = normalize(L); if (L.z > 0.0) L = -L; L.z = min(L.z, -0.35);\n"
+      "  float t = max(sp.z - 0.05, 0.0) / (-L.z);\n"
+      "  sp = vec3(sp.xy + L.xy * t, 0.05);\n"
       "}\n"
-      "vec4 screenPosition = mvp * vec4(p, 1.0);");
-    if(!a) return 0;
-    char*b=splice(a,strstr(a,"void main"),0,"uniform lowp float uShadow;\n"); free(a); return b;
+      "vec4 screenPosition = mvp * vec4(sp, 1.0);", v2?"vPos.xyz":"position", light);
+    char*a=splice(src,at,strlen(key),add); if(!a) return 0;
+    char*u=strstr(a,"\nuniform "); char*b=splice(a,u?u+1:strstr(a,"void main"),0,"uniform lowp float uShadow;\nuniform lowp float uShadowVS;\n"); free(a); return b;
   }
   if(!strstr(src,"gl_FragColor")) return 0;  // fragment shader
   const char*end=strrchr(src,'}'); if(!end) return 0;
-  char*a=splice(src,end,0,"if (uShadow > 0.5) gl_FragColor = vec4(0.0, 0.0, 0.0, 0.42 * step(0.3, gl_FragColor.a));\n");
+  // hanya shader yang memakai discard (daun, pagar) yang perlu melihat alpha
+  char*a=splice(src,end,0, strstr(src,"discard")
+    ? "if (uShadow > 0.01) gl_FragColor = vec4(0.0, 0.0, 0.0, uShadow * step(0.3, gl_FragColor.a));\n"
+    : "if (uShadow > 0.01) gl_FragColor = vec4(0.0, 0.0, 0.0, uShadow);\n");
   if(!a) return 0;
   char*b=splice(a,strstr(a,"void main"),0,"uniform lowp float uShadow;\n"); free(a); return b;
 }
 static void h_src(U s,int n,const char*const*str,const int*len){
   char*src=join(n,str,len), *p=src?patch(src):0;
-  if(p){ const char*c=p; if(strstr(p,"vec3 p = position")) LOG("vertex shader %u dipasangi bayangan",s); o_src(s,1,&c,0); }
+  if(p){ const char*c=p; if(strstr(p,"uShadowVS")) LOG("vertex shader %u dipasangi bayangan",s); o_src(s,1,&c,0); }
   else o_src(s,n,str,len);
   free(p); free(src);
 }
-static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); loc[p]=l+1; } }
+static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); if(o_uni(p,"uShadowVS")<0) l=-1; loc[p]=l+1; } }
 static void h_use(U p){ prog=p; o_use(p); }
 static void set(U c,int on){ if(c==0x0BE2) blendOn=on; else if(c==0x0B71) depthOn=on; else if(c==0x0B90) stencilOn=on; else if(c==0x8037) offsetOn=on; }
 static void h_en(U c){ set(c,1); o_en(c); }
@@ -79,8 +127,8 @@ static void h_smask(U m){ sMask=m; o_smask(m); }
 static void h_fbo(U t,U f){ fbo=f; o_fbo(t,f); }
 static void h_clear(U m){
   if(fbo==0 && (m&0x100)){ // awal frame: bersihkan stencil juga
+    frame();
     o_smask(0xff); clearS(0); o_clear(m|0x400); o_smask(sMask);
-    if(++nFrame%300==0){ LOG("frame %ld, gambar bayangan %ld",nFrame,nShadow); nShadow=0; }
     return;
   }
   o_clear(m);
@@ -89,7 +137,9 @@ static void h_draw(U mode,int count,U type,const void*ix){
   o_draw(mode,count,type,ix);
   int l = prog<4096 ? loc[prog]-1 : -1;
   if(l<0 || fbo!=0 || blendOn || !depthOn || !dWrite) return;
-  uni1f(l,1.0f);
+  if(count<60 || used>=budget) return;   // lewati bagian kecil dan yang melebihi batas
+  used++;
+  uni1f(l,dark);
   o_en(0x0BE2); o_blend(0x0302,0x0303); o_dmask(0);
   o_en(0x8037); polyofs(-2.0f,-4.0f);
   o_en(0x0B90); o_smask(0xff); o_sfunc(0x202,0,0xff); o_sop(0x1E00,0x1E00,0x1E02); // tiap piksel digelapkan sekali
@@ -104,7 +154,7 @@ static void h_draw(U mode,int count,U type,const void*ix){
 
 #define H(n,h,o) {n,(void*)h,(void**)&o}
 static struct { const char*name; void*hook; void**orig; } T[]={
-  H("glShaderSource",h_src,o_src), H("glLinkProgram",h_link,o_link), H("glUseProgram",h_use,o_use),
+  H("fopen",h_fopen,o_fopen), H("open",h_open,o_open), H("glShaderSource",h_src,o_src), H("glLinkProgram",h_link,o_link), H("glUseProgram",h_use,o_use),
   H("glEnable",h_en,o_en), H("glDisable",h_dis,o_dis), H("glBlendFunc",h_blend,o_blend), H("glDepthMask",h_dmask,o_dmask),
   H("glStencilFunc",h_sfunc,o_sfunc), H("glStencilOp",h_sop,o_sop), H("glStencilMask",h_smask,o_smask),
   H("glBindFramebuffer",h_fbo,o_fbo), H("glClear",h_clear,o_clear), H("glDrawElements",h_draw,o_draw),
