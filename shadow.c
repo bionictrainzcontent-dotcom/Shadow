@@ -1,0 +1,144 @@
+// Bayangan proyeksi untuk Trainz 1.3.7 (dipasang ke libarm32_bridge.so, arm64). Versi uji 1.
+#define _GNU_SOURCE
+#include <link.h>
+#include <elf.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <sys/mman.h>
+int __android_log_print(int,const char*,const char*,...);
+#define LOG(...) __android_log_print(4,"SHADOWHOOK",__VA_ARGS__)
+typedef unsigned U;
+
+static void (*o_src)(U,int,const char*const*,const int*);
+static void (*o_link)(U),(*o_use)(U),(*o_en)(U),(*o_dis)(U),(*o_blend)(U,U),(*o_dmask)(unsigned char);
+static void (*o_sfunc)(U,int,U),(*o_sop)(U,U,U),(*o_smask)(U),(*o_fbo)(U,U),(*o_clear)(U),(*o_draw)(U,int,U,const void*);
+static int  (*o_uni)(U,const char*);
+static void (*uni1f)(int,float),(*polyofs)(float,float),(*clearS)(int);
+
+// status GL yang dilacak supaya bisa dikembalikan
+static U prog, fbo, bSrc=1, bDst=0, sFunc=0x207, sVal=0xffffffffu, sFail=0x1E00, sZf=0x1E00, sZp=0x1E00, sMask=0xffffffffu;
+static int sRef, blendOn, depthOn, stencilOn, offsetOn, dWrite=1;
+static int loc[4096];            // lokasi uShadow+1 per program
+static long nShadow, nFrame;
+
+static char* join(int n,const char*const*s,const int*len){
+  size_t t=0; for(int i=0;i<n;i++) t+=(len&&len[i]>=0)?(size_t)len[i]:strlen(s[i]);
+  char*o=malloc(t+1),*p=o; if(!o) return 0;
+  for(int i=0;i<n;i++){ size_t l=(len&&len[i]>=0)?(size_t)len[i]:strlen(s[i]); memcpy(p,s[i],l); p+=l; }
+  *p=0; return o;
+}
+// sisipkan 'add' menggantikan cut byte pada posisi at
+static char* splice(const char*s,const char*at,size_t cut,const char*add){
+  char*o=malloc(strlen(s)+strlen(add)+1); if(!o) return 0;
+  size_t a=at-s; memcpy(o,s,a); strcpy(o+a,add); strcat(o,at+cut); return o;
+}
+static char* patch(const char*src){
+  const char*m=strstr(src,"void main"); if(!m) return 0;
+  const char*key="vec4 screenPosition = mvp * vec4(position, 1.0);";
+  const char*v=strstr(src,key);
+  if(v){ // vertex shader objek
+    if(!strstr(src,"// default.vsh")||!strstr(src,"lightDirection")) return 0;
+    char*a=splice(src,v,strlen(key),
+      "vec3 p = position;\n"
+      "if (uShadow > 0.5) {\n"
+      "  vec3 L = lightDirection[0].xyz;\n"
+      "  if (dot(L,L) < 0.01) L = vec3(0.35, 0.25, -0.9);\n"
+      "  L = normalize(L); L.z = min(L.z, -0.35);\n"
+      "  float t = max(p.z - 0.05, 0.0) / (-L.z);\n"
+      "  p = vec3(p.xy + L.xy * t, 0.05);\n"
+      "}\n"
+      "vec4 screenPosition = mvp * vec4(p, 1.0);");
+    if(!a) return 0;
+    char*b=splice(a,strstr(a,"void main"),0,"uniform lowp float uShadow;\n"); free(a); return b;
+  }
+  if(!strstr(src,"gl_FragColor")) return 0;  // fragment shader
+  const char*end=strrchr(src,'}'); if(!end) return 0;
+  char*a=splice(src,end,0,"if (uShadow > 0.5) gl_FragColor = vec4(0.0, 0.0, 0.0, 0.42 * step(0.3, gl_FragColor.a));\n");
+  if(!a) return 0;
+  char*b=splice(a,strstr(a,"void main"),0,"uniform lowp float uShadow;\n"); free(a); return b;
+}
+static void h_src(U s,int n,const char*const*str,const int*len){
+  char*src=join(n,str,len), *p=src?patch(src):0;
+  if(p){ const char*c=p; if(strstr(p,"vec3 p = position")) LOG("vertex shader %u dipasangi bayangan",s); o_src(s,1,&c,0); }
+  else o_src(s,n,str,len);
+  free(p); free(src);
+}
+static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); loc[p]=l+1; } }
+static void h_use(U p){ prog=p; o_use(p); }
+static void set(U c,int on){ if(c==0x0BE2) blendOn=on; else if(c==0x0B71) depthOn=on; else if(c==0x0B90) stencilOn=on; else if(c==0x8037) offsetOn=on; }
+static void h_en(U c){ set(c,1); o_en(c); }
+static void h_dis(U c){ set(c,0); o_dis(c); }
+static void h_blend(U a,U b){ bSrc=a; bDst=b; o_blend(a,b); }
+static void h_dmask(unsigned char w){ dWrite=w; o_dmask(w); }
+static void h_sfunc(U f,int r,U m){ sFunc=f; sRef=r; sVal=m; o_sfunc(f,r,m); }
+static void h_sop(U a,U b,U c){ sFail=a; sZf=b; sZp=c; o_sop(a,b,c); }
+static void h_smask(U m){ sMask=m; o_smask(m); }
+static void h_fbo(U t,U f){ fbo=f; o_fbo(t,f); }
+static void h_clear(U m){
+  if(fbo==0 && (m&0x100)){ // awal frame: bersihkan stencil juga
+    o_smask(0xff); clearS(0); o_clear(m|0x400); o_smask(sMask);
+    if(++nFrame%300==0){ LOG("frame %ld, gambar bayangan %ld",nFrame,nShadow); nShadow=0; }
+    return;
+  }
+  o_clear(m);
+}
+static void h_draw(U mode,int count,U type,const void*ix){
+  o_draw(mode,count,type,ix);
+  int l = prog<4096 ? loc[prog]-1 : -1;
+  if(l<0 || fbo!=0 || blendOn || !depthOn || !dWrite) return;
+  uni1f(l,1.0f);
+  o_en(0x0BE2); o_blend(0x0302,0x0303); o_dmask(0);
+  o_en(0x8037); polyofs(-2.0f,-4.0f);
+  o_en(0x0B90); o_smask(0xff); o_sfunc(0x202,0,0xff); o_sop(0x1E00,0x1E00,0x1E02); // tiap piksel digelapkan sekali
+  o_draw(mode,count,type,ix);
+  nShadow++;
+  uni1f(l,0.0f);
+  o_dis(0x0BE2); o_blend(bSrc,bDst); o_dmask(1);
+  if(!offsetOn) o_dis(0x8037);
+  if(!stencilOn) o_dis(0x0B90);
+  o_smask(sMask); o_sfunc(sFunc,sRef,sVal); o_sop(sFail,sZf,sZp);
+}
+
+#define H(n,h,o) {n,(void*)h,(void**)&o}
+static struct { const char*name; void*hook; void**orig; } T[]={
+  H("glShaderSource",h_src,o_src), H("glLinkProgram",h_link,o_link), H("glUseProgram",h_use,o_use),
+  H("glEnable",h_en,o_en), H("glDisable",h_dis,o_dis), H("glBlendFunc",h_blend,o_blend), H("glDepthMask",h_dmask,o_dmask),
+  H("glStencilFunc",h_sfunc,o_sfunc), H("glStencilOp",h_sop,o_sop), H("glStencilMask",h_smask,o_smask),
+  H("glBindFramebuffer",h_fbo,o_fbo), H("glClear",h_clear,o_clear), H("glDrawElements",h_draw,o_draw),
+};
+#define NT (sizeof(T)/sizeof(T[0]))
+static void got(uintptr_t base,const Elf64_Rela*r,size_t size,const Elf64_Sym*sym,const char*str){
+  if(!r) return;
+  long pg=sysconf(_SC_PAGESIZE);
+  for(size_t i=0;i<size/sizeof(*r);i++){
+    size_t s=ELF64_R_SYM(r[i].r_info); if(!s) continue;
+    for(size_t h=0;h<NT;h++){
+      if(strcmp(str+sym[s].st_name,T[h].name)) continue;
+      void**slot=(void**)(base+r[i].r_offset);
+      if(mprotect((void*)((uintptr_t)slot&~(uintptr_t)(pg-1)),pg,PROT_READ|PROT_WRITE)) continue;
+      if(*slot!=T[h].hook){ *T[h].orig=*slot; *slot=T[h].hook; }
+    }
+  }
+}
+static int cb(struct dl_phdr_info*in,size_t sz,void*u){
+  if(!in->dlpi_name||!strstr(in->dlpi_name,"libarm32_bridge")) return 0;
+  uintptr_t base=in->dlpi_addr; const Elf64_Dyn*d=0;
+  for(int i=0;i<in->dlpi_phnum;i++) if(in->dlpi_phdr[i].p_type==PT_DYNAMIC) d=(const void*)(base+in->dlpi_phdr[i].p_vaddr);
+  const Elf64_Sym*sym=0; const char*str=0; const Elf64_Rela*rela=0,*plt=0; size_t rs=0,ps=0;
+  for(;d&&d->d_tag!=DT_NULL;d++){ uintptr_t v=base+d->d_un.d_ptr;
+    switch(d->d_tag){ case DT_SYMTAB:sym=(const void*)v;break; case DT_STRTAB:str=(const void*)v;break;
+      case DT_RELA:rela=(const void*)v;break; case DT_RELASZ:rs=d->d_un.d_val;break;
+      case DT_JMPREL:plt=(const void*)v;break; case DT_PLTRELSZ:ps=d->d_un.d_val;break; } }
+  if(sym&&str){ got(base,rela,rs,sym,str); got(base,plt,ps,sym,str); }
+  return 1;
+}
+extern int glGetUniformLocation(unsigned,const char*); extern void glUniform1f(int,float); extern void glPolygonOffset(float,float); extern void glClearStencil(int);
+__attribute__((constructor)) static void start(void){
+  uni1f=glUniform1f; polyofs=glPolygonOffset; clearS=glClearStencil; o_uni=glGetUniformLocation;
+  dl_iterate_phdr(cb,0);
+  int ok=1; for(size_t h=0;h<NT;h++) if(!*T[h].orig){ ok=0; LOG("GAGAL kait %s",T[h].name); }
+  LOG("terpasang: %s",ok?"lengkap":"tidak lengkap");
+}
