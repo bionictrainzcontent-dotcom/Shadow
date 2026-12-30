@@ -24,7 +24,7 @@ static void (*uni1f)(int,float),(*polyofs)(float,float),(*clearS)(int);
 static U prog, fbo, bSrc=1, bDst=0, sFunc=0x207, sVal=0xffffffffu, sFail=0x1E00, sZf=0x1E00, sZp=0x1E00, sMask=0xffffffffu;
 static int sRef, blendOn, depthOn, stencilOn, offsetOn, dWrite=1;
 static int loc[4096];            // lokasi uShadow+1 per program
-static long nShadow, nFrame;
+static long nShadow, nFrame, sNoProg, sBlend, sDepth, sSmall, sBudget;
 // batas bayangan per frame: naik kalau lancar, turun kalau berat
 static int maxB=400, budget=150, used;
 static double lastT, avg=33.0;
@@ -60,7 +60,9 @@ static void frame(void){
   if(avg>40.0) budget-=8; else if(avg<35.0) budget+=4;
   if(budget<0) budget=0;
   if(budget>maxB) budget=maxB;
-  if(++nFrame%300==0){ LOG("frame %ld, %.0f ms, batas %d, gambar bayangan %ld",nFrame,avg,budget,nShadow); nShadow=0; }
+  if(++nFrame%300==0){ LOG("frame %ld, %.0f ms, batas %d, gambar bayangan %ld",nFrame,avg,budget,nShadow);
+    LOG("dilewati: shader %ld, blend %ld, depth %ld, kecil %ld, batas %ld",sNoProg,sBlend,sDepth,sSmall,sBudget);
+    nShadow=sNoProg=sBlend=sDepth=sSmall=sBudget=0; }
 }
 
 static char* join(int n,const char*const*s,const int*len){
@@ -114,7 +116,7 @@ static void h_src(U s,int n,const char*const*str,const int*len){
   else o_src(s,n,str,len);
   free(p); free(src);
 }
-static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); if(o_uni(p,"uShadowVS")<0) l=-1; loc[p]=l+1; } }
+static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); if(o_uni(p,"uShadowVS")<0) l=-1; loc[p]=l+1; LOG("program %u bayangan=%s",p,l>=0?"ya":"tidak"); } }
 static void h_use(U p){ prog=p; o_use(p); }
 static void set(U c,int on){ if(c==0x0BE2) blendOn=on; else if(c==0x0B71) depthOn=on; else if(c==0x0B90) stencilOn=on; else if(c==0x8037) offsetOn=on; }
 static void h_en(U c){ set(c,1); o_en(c); }
@@ -136,8 +138,13 @@ static void h_clear(U m){
 static void h_draw(U mode,int count,U type,const void*ix){
   o_draw(mode,count,type,ix);
   int l = prog<4096 ? loc[prog]-1 : -1;
-  if(l<0 || fbo!=0 || blendOn || !depthOn || !dWrite) return;
-  if(count<60 || used>=budget) return;   // lewati bagian kecil dan yang melebihi batas
+  if(fbo!=0) return;
+  if(l<0){ sNoProg++; return; }           // shader belum ditangani
+  // material kereta addon bisa memakai blend biasa sambil tetap menulis depth
+  if(blendOn && !(bSrc==0x0302 && bDst==0x0303) && !(bSrc==1 && bDst==0)){ sBlend++; return; }
+  if(!depthOn || !dWrite){ sDepth++; return; }
+  if(count<36){ sSmall++; return; }
+  if(used>=budget){ sBudget++; return; }
   used++;
   uni1f(l,dark);
   o_en(0x0BE2); o_blend(0x0302,0x0303); o_dmask(0);
@@ -146,7 +153,7 @@ static void h_draw(U mode,int count,U type,const void*ix){
   o_draw(mode,count,type,ix);
   nShadow++;
   uni1f(l,0.0f);
-  o_dis(0x0BE2); o_blend(bSrc,bDst); o_dmask(1);
+  if(!blendOn) o_dis(0x0BE2); o_blend(bSrc,bDst); o_dmask(1);
   if(!offsetOn) o_dis(0x8037);
   if(!stencilOn) o_dis(0x0B90);
   o_smask(sMask); o_sfunc(sFunc,sRef,sVal); o_sop(sFail,sZf,sZp);
