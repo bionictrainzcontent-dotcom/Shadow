@@ -10,6 +10,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <stdarg.h>
+#include <jni.h>
+#include <dlfcn.h>
 int __android_log_print(int,const char*,const char*,...);
 #define LOG(...) __android_log_print(4,"SHADOWHOOK",__VA_ARGS__)
 typedef unsigned U;
@@ -23,6 +25,9 @@ static void (*uni1f)(int,float),(*polyofs)(float,float),(*clearS)(int);
 // status GL yang dilacak supaya bisa dikembalikan
 static U prog, fbo, bSrc=1, bDst=0, sFunc=0x207, sVal=0xffffffffu, sFail=0x1E00, sZf=0x1E00, sZp=0x1E00, sMask=0xffffffffu;
 static int sRef, blendOn, depthOn, stencilOn, offsetOn, dWrite=1;
+static int zloc[4096], lloc[4096]; static float zoom=1.0f;
+static float lk[4]={1,1,1,0};   // terang, kontras, warna, hangat
+extern void glUniform4f(int,float,float,float,float);
 static int loc[4096];            // lokasi uShadow+1 per program
 static long nShadow, nFrame, sNoProg, sBlend, sDepth, sSmall, sBudget;
 // batas bayangan per frame: naik kalau lancar, turun kalau berat
@@ -56,6 +61,14 @@ static void frame(void){
   if(dt<5.0) return;                 // clear kedua di frame yang sama
   lastT=now; used=0;
   static int tick; if(tick++%90==0) settings();
+  const char*e;   // nilai dari panel di layar, mengalahkan file
+  if((e=getenv("TZ_ZOOM"))) zoom=atoi(e)/100.0f;
+  if((e=getenv("TZ_BAYANGAN"))) maxB=atoi(e);
+  if((e=getenv("TZ_GELAP"))) dark=atoi(e)/100.0f;
+  if((e=getenv("TZ_TERANG"))) lk[0]=atoi(e)/100.0f;
+  if((e=getenv("TZ_KONTRAS"))) lk[1]=atoi(e)/100.0f;
+  if((e=getenv("TZ_WARNA"))) lk[2]=atoi(e)/100.0f;
+  if((e=getenv("TZ_HANGAT"))) lk[3]=(atoi(e)-20)/200.0f;
   if(dt<200.0) avg=avg*0.9+dt*0.1;   // abaikan jeda loading
   if(avg>40.0) budget-=8; else if(avg<35.0) budget+=4;
   if(budget<0) budget=0;
@@ -110,13 +123,27 @@ static char* patch(const char*src){
   if(!a) return 0;
   char*b=splice(a,strstr(a,"void main"),0,"uniform lowp float uShadow;\n"); free(a); return b;
 }
+static char* addzoom(const char*src){
+  if(!strstr(src,"gl_Position")||!strstr(src,"mvp")) return 0;
+  const char*end=strrchr(src,'}'); if(!end) return 0;
+  char*a=splice(src,end,0,"if (uZoom > 0.1) gl_Position.xy *= uZoom;\n"); if(!a) return 0;
+  char*u=strstr(a,"\nuniform "); char*b=splice(a,u?u+1:strstr(a,"void main"),0,"uniform highp float uZoom;\n"); free(a); return b;
+}
+static char* addlook(const char*src){
+  if(!strstr(src,"gl_FragColor")||strstr(src,"DiUI")) return 0;
+  const char*end=strrchr(src,'}'); if(!end) return 0;
+  char*a=splice(src,end,0,"if (uLook.x > 0.01) { lowp vec3 c = gl_FragColor.rgb * uLook.x; c = (c - 0.5) * uLook.y + 0.5; c = mix(vec3(dot(c, vec3(0.3, 0.6, 0.1))), c, uLook.z); gl_FragColor.rgb = c * vec3(1.0 + uLook.w, 1.0, 1.0 - uLook.w); }\n"); if(!a) return 0;
+  char*u=strstr(a,"\nuniform "); char*b=splice(a,u?u+1:strstr(a,"void main"),0,"uniform mediump vec4 uLook;\n"); free(a); return b;
+}
 static void h_src(U s,int n,const char*const*str,const int*len){
   char*src=join(n,str,len), *p=src?patch(src):0;
+  char*z=src?addzoom(p?p:src):0; if(z){ free(p); p=z; }
+  char*w=src?addlook(p?p:src):0; if(w){ free(p); p=w; }
   if(p){ const char*c=p; if(strstr(p,"uShadowVS")) LOG("vertex shader %u dipasangi bayangan",s); o_src(s,1,&c,0); }
   else o_src(s,n,str,len);
   free(p); free(src);
 }
-static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); if(o_uni(p,"uShadowVS")<0) l=-1; loc[p]=l+1; LOG("program %u bayangan=%s",p,l>=0?"ya":"tidak"); } }
+static void h_link(U p){ o_link(p); if(p<4096){ int l=o_uni(p,"uShadow"); if(o_uni(p,"uShadowVS")<0) l=-1; loc[p]=l+1; zloc[p]=o_uni(p,"uZoom")+1; lloc[p]=o_uni(p,"uLook")+1; LOG("program %u bayangan=%s",p,l>=0?"ya":"tidak"); } }
 static void h_use(U p){ prog=p; o_use(p); }
 static void set(U c,int on){ if(c==0x0BE2) blendOn=on; else if(c==0x0B71) depthOn=on; else if(c==0x0B90) stencilOn=on; else if(c==0x8037) offsetOn=on; }
 static void h_en(U c){ set(c,1); o_en(c); }
@@ -136,6 +163,9 @@ static void h_clear(U m){
   o_clear(m);
 }
 static void h_draw(U mode,int count,U type,const void*ix){
+  // tampilan 2D digambar tanpa depth test, jadi tidak ikut di-zoom
+  if(prog<4096&&zloc[prog]) uni1f(zloc[prog]-1, depthOn?zoom:1.0f);
+  if(prog<4096&&lloc[prog]) glUniform4f(lloc[prog]-1, depthOn?lk[0]:0.0f, lk[1], lk[2], lk[3]);
   o_draw(mode,count,type,ix);
   int l = prog<4096 ? loc[prog]-1 : -1;
   if(fbo!=0) return;
@@ -193,7 +223,23 @@ static int cb(struct dl_phdr_info*in,size_t sz,void*u){
   return 1;
 }
 extern int glGetUniformLocation(unsigned,const char*); extern void glUniform1f(int,float); extern void glPolygonOffset(float,float); extern void glClearStencil(int);
+static void panel(void){
+  jint (*vms)(JavaVM**,jsize,jsize*)=0; void*h=dlopen("libnativehelper.so",RTLD_NOW);
+  if(h) vms=dlsym(h,"JNI_GetCreatedJavaVMs");
+  JavaVM*vm=0; jsize n=0; JNIEnv*env=0;
+  if(!vms||vms(&vm,1,&n)||!n||(*vm)->GetEnv(vm,(void**)&env,JNI_VERSION_1_6)){ LOG("panel: tidak dapat JavaVM"); return; }
+  jclass at=(*env)->FindClass(env,"android/app/ActivityThread");
+  jobject app=(*env)->CallStaticObjectMethod(env,at,(*env)->GetStaticMethodID(env,at,"currentApplication","()Landroid/app/Application;"));
+  if(!app){ LOG("panel: aplikasi belum ada"); return; }
+  jclass ctx=(*env)->FindClass(env,"android/content/Context"), cl=(*env)->FindClass(env,"java/lang/ClassLoader");
+  jobject ld=(*env)->CallObjectMethod(env,app,(*env)->GetMethodID(env,ctx,"getClassLoader","()Ljava/lang/ClassLoader;"));
+  jclass ov=(*env)->CallObjectMethod(env,ld,(*env)->GetMethodID(env,cl,"loadClass","(Ljava/lang/String;)Ljava/lang/Class;"),(*env)->NewStringUTF(env,"oprek.Overlay"));
+  if((*env)->ExceptionCheck(env)||!ov){ (*env)->ExceptionClear(env); LOG("panel: kelas tidak ada"); return; }
+  (*env)->CallStaticVoidMethod(env,ov,(*env)->GetStaticMethodID(env,ov,"start","(Landroid/app/Application;)V"),app);
+  if((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); else LOG("panel terpasang");
+}
 __attribute__((constructor)) static void start(void){
+  panel();
   uni1f=glUniform1f; polyofs=glPolygonOffset; clearS=glClearStencil; o_uni=glGetUniformLocation;
   dl_iterate_phdr(cb,0);
   int ok=1; for(size_t h=0;h<NT;h++) if(!*T[h].orig){ ok=0; LOG("GAGAL kait %s",T[h].name); }
